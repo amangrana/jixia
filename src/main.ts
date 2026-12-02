@@ -48,12 +48,14 @@ const models = await loadModels({ cachePath: join(root, 'data', 'models.json'), 
 let quota: QuotaMonitor | undefined;
 const groups = await Groups.open({ root, config, logins, models, usage: () => quota?.get() ?? {} });
 // Subscription usage, read now and every 5 minutes. No model is called.
-// Only for CLIs on a subscription login: an API-key login has no such limits.
+// Only for CLIs on a subscription login (an API-key login has no such limits)
+// with a bot switched on; switching one on reads it at once.
 quota = createQuotaMonitor({
-  providers: [...byProvider.keys()].filter(provider => groups.bots.some(bot => bot.provider === provider && bot.login.kind === 'subscription')),
+  providers: () => [...byProvider.keys()].filter(provider => groups.bots.some(bot => bot.provider === provider && bot.on && bot.login.kind === 'subscription')),
   deps: { run: defaultRun(work), openCodex: openCodexAppServer(work) },
 });
 quota.start();
+groups.subscribe(event => { if (event.type === 'bots') void quota?.refresh(); });
 // The page's "退出稷下": stop polling, close the server, give up the lock, end.
 // A forced exit also ends CLI calls still running; their rounds are closed as
 // interrupted on the next start, as after any restart.
@@ -70,4 +72,4 @@ const exit = async (force: boolean) => {
 };
 const server = await startServer({ groups, port: config.port, staticDir: join(root, 'web', 'dist'), quota, onExit: force => void exit(force) });
 console.log(`稷下已启动，在浏览器里打开：http://127.0.0.1:${server.port}`);
-for (const bot of groups.bots) console.log(`  ${bot.name}（${bot.provider}）：${bot.enabled ? '已启用' : '未启用'}，${bot.login.detail}；${bot.models.note ?? `可选 ${bot.models.models.length} 个模型`}`);
+for (const bot of groups.bots) console.log(`  ${bot.name}（${bot.provider}）：${bot.enabled ? '已启用' : '未启用'}${bot.on ? '' : '，已在边栏关闭'}，${bot.login.detail}；${bot.models.note ?? `可选 ${bot.models.models.length} 个模型`}`);

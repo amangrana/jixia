@@ -12,6 +12,10 @@ bots:                     # model 和 effort 只是新建群时的初始选择�
     provider: codex       # Codex CLI
     # model: gpt-6-luna
     # effort: low
+  gemini:
+    provider: agy         # Antigravity CLI
+    # model: gemini-4-carbon
+    # effort: low
 
 defaultWriter: claude     # 公共记忆的默认写入者；消息只 @ 一个 bot 时由那个 bot 写
 
@@ -27,7 +31,7 @@ keepCliSessions: false    # 新建群时“保存会话”开关的初始值；�
 webSearch: false          # 新建群时“联网搜索”开关的初始值；每个群可以在界面上单独改
 
 compact:                  # 对话过长时自动压缩成摘要；指令在 prompts/compact.md
-  provider: claude        # 用哪个 CLI 做压缩：claude 或 codex
+  provider: claude        # 用哪个 CLI 做压缩：claude、codex 或 agy
   model: sonnet
   effort: low
   thresholdTokens: 40000  # 摘要加摘要之后的原文超过这个大小（估算）就压缩

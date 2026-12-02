@@ -26,6 +26,8 @@ export const api = {
   groups: () => call<{ groups: GroupInfo[] }>('GET', '/api/groups'),
   memory: () => call<{ files: MemoryFile[] }>('GET', '/api/memory'),
   saveMemory: (name: string, content: string, baseVersion: string) => call<{ file: MemoryFile }>('PUT', `/api/memory/${encodeURIComponent(name)}`, { content, baseVersion }),
+  /** Switches a bot on or off for every group. */
+  setBot: (name: string, on: boolean) => call<{ bots: BotStatus[] }>('PUT', `/api/bots/${encodeURIComponent(name)}`, { on }),
   quota: () => call<{ quotas: Quotas }>('GET', '/api/quota'),
   refreshQuota: () => call<{ quotas: Quotas }>('POST', '/api/quota/refresh'),
   createGroup: (name: string) => call<{ group: GroupInfo }>('POST', '/api/groups', { name }),

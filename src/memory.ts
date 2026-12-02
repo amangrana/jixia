@@ -19,7 +19,8 @@ export const HISTORY_KEEP = 20;
 export type MemoryFiles = {
   commonPath: string;
   selfPath: (bot: string) => string;
-  defaultWriter: string;
+  /** A function when it can change: a bot switched off hands the job to the next one. */
+  defaultWriter: string | (() => string);
   /** Above this size a notice asks the user to tidy the file. Nothing is refused or trimmed. */
   maxMemoryTokens?: number;
   /** Bots that have a memory file, in display order. Needed only for reading and editing. */
@@ -92,7 +93,7 @@ export function createMemory(files: MemoryFiles) {
   };
 
   const apply: ApplyMemory = async ({ bot, targets, requests }) => {
-    const writer = designatedWriter(targets, files.defaultWriter);
+    const writer = designatedWriter(targets, typeof files.defaultWriter === 'function' ? files.defaultWriter() : files.defaultWriter);
     const notices: string[] = [];
     for (const request of requests) {
       const common = request.target === 'common';

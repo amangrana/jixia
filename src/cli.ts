@@ -1,15 +1,17 @@
 import { spawn } from 'node:child_process';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { readdirSync } from 'node:fs';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, parse as parsePath, resolve, sep } from 'node:path';
 
-// Headless calls to the locally logged-in Claude Code and Codex CLIs.
+// Headless calls to the locally logged-in Claude Code, Codex and Antigravity CLIs.
 // Flags follow "实测确定的调用方式" in the design doc; evidence is in
 // "jixia CLI 实测记录.md". Change them only together with a new probe.
 
 import type { MemoryRequest } from './memory.ts';
 
-export type Provider = 'claude' | 'codex';
+export type Provider = 'claude' | 'codex' | 'agy';
+export const PROVIDERS: readonly Provider[] = ['claude', 'codex', 'agy'];
 export type { MemoryRequest };
 /** `model` and `effort` say what answered; they are added by runCli, never taken from the bot's own output. */
 // `moreToSay` is the bot's own word on whether it has more to add; it matters only in discussion steps.
@@ -25,6 +27,10 @@ export const DEFAULT_MODEL_LABEL = '默认模型';
  * or else the default the startup query reported.
  */
 export function usedModel(provider: Provider, stdout: string, configured: string | undefined, fallback?: string): string {
+  if (provider === 'agy') {
+    const model = agyEvents(stdout).find(event => event.event === 'init')?.init?.model;
+    if (typeof model === 'string' && model) return model;
+  }
   if (provider === 'claude') {
     try {
       const usage = (JSON.parse(stdout) as { modelUsage?: Record<string, { outputTokens?: number }> }).modelUsage ?? {};
@@ -39,7 +45,7 @@ export type CliConfig = {
   provider: Provider;
   /** Empty directory the CLI starts in. Must already exist. */
   workDir: string;
-  /** Directory Claude Code may read (the jixia folder). Codex ignores it: its read-only sandbox already reads outside the work directory. */
+  /** Directory Claude Code and Antigravity may read (the jixia folder). Codex ignores it: its read-only sandbox already reads outside the work directory. */
   readDir: string;
   timeoutMs: number;
   executable?: string;
@@ -120,15 +126,87 @@ export function validateOutput(data: unknown): BotOutput {
  * Codex gets everything on stdin: no placement made its cache hit reliably.
  */
 export function splitPrompt(provider: Provider, prompt: string, stable: string | undefined): { system?: string; stdin: string } {
-  if (provider !== 'claude' || !stable || !prompt.startsWith(stable + '\n')) return { stdin: prompt };
+  if (provider === 'codex' || !stable || !prompt.startsWith(stable + '\n')) return { stdin: prompt };
   return { system: stable, stdin: prompt.slice(stable.length + 1) };
 }
 
 // Read only, plus web search and page fetching when switched on. Never anything that writes or runs commands.
 const claudeTools = (config: CliConfig) => config.webSearch ? 'Read,WebSearch,WebFetch' : 'Read';
 
+// Antigravity: the agent's whole tool list. Everything else (writing, commands,
+// the browser, subagents, images) is simply not there. Its page reader
+// (read_url_content) is accepted in the list but never offered to the model,
+// even with read_url allowed, so searching is all the web it gets.
+export const AGY_AGENT = 'jixia';
+// `finish` is how the answer comes back as the --json-schema object; without it the model only writes text.
+export const agyTools = (webSearch: boolean | undefined) => ['read_file', ...(webSearch ? ['search_web'] : []), 'finish'];
+
+/**
+ * The agent file Antigravity reads from `.agents/agents/` in its working
+ * directory. Its body is the system prompt; inheriting nothing keeps the
+ * user's own plugins, skills, rules and MCP servers out of the call.
+ */
+export function agyAgentFile(system: string | undefined, webSearch: boolean | undefined): string {
+  return [
+    '---',
+    `name: ${AGY_AGENT}`,
+    'description: A read-only member of the jixia group chat',
+    'tools:',
+    ...agyTools(webSearch).map(tool => `  - ${tool}`),
+    'inheritCustomizations: false',
+    'inheritMcp: false',
+    '---',
+    system ?? '你是稷下群聊里的一个成员。',
+    '',
+  ].join('\n');
+}
+
+/**
+ * Deny rules for one Antigravity call, the second layer under the agent's tool
+ * list. Reads outside `root` are refused by path prefix (read_file takes no
+ * regex): other drives, and at each level above `root` every entry but the
+ * next one down. Worked out on every call, so a folder made later is covered.
+ */
+export function agyDenyRules(root: string, webSearch: boolean | undefined, list: (dir: string) => string[] = dir => readdirSync(dir)): string[] {
+  const deny = ['write_file(*)', 'command(*)', 'mcp(*)', 'unsandboxed(*)', ...(webSearch ? [] : ['read_url(*)'])];
+  const absolute = resolve(root);
+  const { root: drive } = parsePath(absolute);
+  const slash = (path: string) => path.split(sep).join('/');
+  if (process.platform === 'win32') {
+    for (const letter of 'ABCDEFGHIJKLMNOPQRSTUVWXYZ') if (`${letter}:\\`.toUpperCase() !== drive.toUpperCase()) deny.push(`read_file(${letter}:/)`);
+  }
+  let dir = drive;
+  for (const part of absolute.slice(drive.length).split(sep).filter(Boolean)) {
+    let entries: string[] = [];
+    try { entries = list(dir); } catch { /* unreadable: nothing to name */ }
+    for (const entry of entries) if (entry.toLowerCase() !== part.toLowerCase()) deny.push(`read_file(${slash(join(dir, entry))})`);
+    dir = join(dir, part);
+  }
+  return deny;
+}
+
+/** The model name Antigravity takes: its list puts the effort at the end of the ID (`gemini-4-carbon-low`). */
+export function agyModel(model: string | undefined, effort: string | undefined): string[] {
+  if (model) return ['--model', effort ? `${model}-${effort}` : model];
+  return effort ? ['--effort', effort] : [];
+}
+
 /** `files` are the per-call temp paths: Codex's schema and answer, and for Claude the system prompt file when there is one. */
 export function buildArgs(config: CliConfig, files: { schema: string; final: string; system?: string }): string[] {
+  if (config.provider === 'agy') {
+    return [
+      '--agent', AGY_AGENT,
+      '--add-dir', config.readDir,
+      '--input-format', 'stream-json', '--output-format', 'stream-json',
+      // A message starting with "/" must reach the model, not run a CLI command.
+      '--disable-slash-commands',
+      '--json-schema', JSON.stringify(OUTPUT_SCHEMA),
+      '--settings', JSON.stringify({ permissions: { deny: agyDenyRules(config.readDir, config.webSearch) } }),
+      ...agyModel(config.model, config.effort),
+      // -p takes its value from the next word, so it is given an empty one: the prompt comes on stdin.
+      '--print=',
+    ];
+  }
   if (config.provider === 'claude') {
     return [
       '-p',
@@ -169,7 +247,7 @@ export function buildArgs(config: CliConfig, files: { schema: string; final: str
 
 // Credentials or endpoints that would route a call to API billing instead of
 // the subscription login. Removed only from the child's environment.
-const BILLING_OVERRIDE = /^(?:ANTHROPIC_(?:API_KEY|AUTH_TOKEN|BASE_URL)|OPENAI_(?:API_KEY|BASE_URL|API_BASE)|CODEX_API_KEY|CLAUDE_CODE_USE_(?:BEDROCK|VERTEX|FOUNDRY))$/i;
+const BILLING_OVERRIDE = /^(?:ANTHROPIC_(?:API_KEY|AUTH_TOKEN|BASE_URL)|OPENAI_(?:API_KEY|BASE_URL|API_BASE)|CODEX_API_KEY|CLAUDE_CODE_USE_(?:BEDROCK|VERTEX|FOUNDRY)|GEMINI_API_KEY|GOOGLE_API_KEY|GOOGLE_GENAI_USE_VERTEXAI)$/i;
 export function subscriptionEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   return Object.fromEntries(Object.entries(env).filter(([name]) => !BILLING_OVERRIDE.test(name)));
 }
@@ -253,11 +331,35 @@ export function runProcess(executable: string, args: string[], options: { cwd: s
   });
 }
 
+type AgyEvent = { event?: string; init?: { model?: unknown; conversation_id?: unknown }; conversation_id?: unknown; result?: { status?: unknown; error?: unknown; structured_output?: unknown; conversation_id?: unknown } };
+/** Antigravity's stream-json output: one event per line. Lines that are not JSON are skipped. */
+export function agyEvents(stdout: string): AgyEvent[] {
+  const events: AgyEvent[] = [];
+  for (const line of stdout.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    try { const event = JSON.parse(line); if (event && typeof event === 'object') events.push(event as AgyEvent); } catch { /* not an event */ }
+  }
+  return events;
+}
+/** The conversation Antigravity saved for this call, so it can be deleted afterwards. */
+export function agyConversation(stdout: string): string | undefined {
+  for (const event of agyEvents(stdout)) {
+    const id = event.conversation_id ?? event.init?.conversation_id ?? event.result?.conversation_id;
+    if (typeof id === 'string' && /^[0-9a-f-]{8,64}$/i.test(id)) return id;
+  }
+  return undefined;
+}
+
 /** Pulls the business object out of what the CLI produced. `final` is Codex's --output-last-message file content. */
 export function parseOutput(provider: Provider, stdout: string, final: string | undefined): BotOutput {
   let data: unknown;
   try {
-    if (provider === 'claude') {
+    if (provider === 'agy') {
+      const result = agyEvents(stdout).filter(event => event.event === 'result').at(-1)?.result;
+      if (!result) throw new CliError('invalid-output', 'Antigravity 没有给出回答');
+      if (result.status !== 'SUCCESS') throw new CliError('invalid-output', `Antigravity 报告调用出错（${String(result.status)}）`, String(result.error ?? ''));
+      data = result.structured_output;
+    } else if (provider === 'claude') {
       const envelope = JSON.parse(stdout) as { is_error?: boolean; result?: unknown; structured_output?: unknown };
       if (envelope.is_error) throw new CliError('invalid-output', 'Claude Code 报告调用出错', String(envelope.result ?? ''));
       data = envelope.structured_output;
@@ -272,7 +374,17 @@ export function parseOutput(provider: Provider, stdout: string, final: string | 
   return validateOutput(data);
 }
 
-const NAME: Record<Provider, string> = { claude: 'Claude Code', codex: 'Codex' };
+export const CLI_NAME: Record<Provider, string> = { claude: 'Claude Code', codex: 'Codex', agy: 'Antigravity' };
+const NAME = CLI_NAME;
+
+/**
+ * Antigravity has no way to not save a call, so the conversation is deleted
+ * afterwards. A failure only leaves a file behind; the answer stands.
+ */
+async function forgetAgyConversation(id: string, config: CliConfig): Promise<void> {
+  try { await runProcess(config.executable ?? 'agy', ['conversations', 'clean', '--yes', id], { cwd: config.workDir, input: '', timeoutMs: 20000, env: subscriptionEnv(config.env) }); }
+  catch { /* left behind; `agy conversations clean` can remove it later */ }
+}
 const tail = (text: string) => text.trim().slice(-2000);
 
 /**
@@ -285,20 +397,32 @@ export async function runCli(config: CliConfig, prompt: string, stable?: string)
     const { system, stdin } = splitPrompt(config.provider, prompt, stable);
     const files = { schema: join(scratch, 'schema.json'), final: join(scratch, 'final.json'), ...(system === undefined ? {} : { system: join(scratch, 'system.md') }) };
     if (config.provider === 'codex') await writeFile(files.schema, JSON.stringify(OUTPUT_SCHEMA), 'utf8');
-    if (system !== undefined) await writeFile(files.system!, system, 'utf8');
+    const agy = config.provider === 'agy';
+    if (agy) {
+      // The agent must sit in the working directory, so each call gets its own: groups answering at once must not overwrite each other's.
+      await mkdir(join(scratch, '.agents', 'agents'), { recursive: true });
+      await writeFile(join(scratch, '.agents', 'agents', `${AGY_AGENT}.md`), agyAgentFile(system, config.webSearch), 'utf8');
+    } else if (system !== undefined) await writeFile(files.system!, system, 'utf8');
+    const text = stdin.endsWith('\n') ? stdin : stdin + '\n';
     const result = await runProcess(config.executable ?? config.provider, buildArgs(config, files), {
-      cwd: config.workDir,
-      input: stdin.endsWith('\n') ? stdin : stdin + '\n',
+      cwd: agy ? scratch : config.workDir,
+      input: agy ? JSON.stringify({ event: 'user', message: { content: text } }) + '\n' : text,
       timeoutMs: config.timeoutMs,
       env: subscriptionEnv(config.env),
     });
+    const conversation = agy && !config.keepSession ? agyConversation(result.stdout) : undefined;
+    if (conversation) await forgetAgyConversation(conversation, config);
     if (result.timedOut) {
       const waited = `${NAME[config.provider]} 超过 ${Math.round(config.timeoutMs / 1000)} 秒没有回答`;
       throw new CliError('timeout', result.reaped ? `${waited}，已终止` : `${waited}，进程回收未确认（PID ${result.pid}），可能仍在运行`);
     }
     // exitCode 0 with reaped false: the CLI finished, but something it started
     // still held the pipes. Its answer is complete, so use it.
-    if (result.exitCode !== 0) throw new CliError('exit', `${NAME[config.provider]} 异常退出（退出码 ${result.exitCode}）`, tail(result.stderr || result.stdout));
+    if (result.exitCode !== 0) {
+      // Antigravity says what went wrong in its result event; that beats an exit code.
+      if (agy) parseOutput('agy', result.stdout, undefined);
+      throw new CliError('exit', `${NAME[config.provider]} 异常退出（退出码 ${result.exitCode}）`, tail(result.stderr || result.stdout));
+    }
     const final = config.provider === 'codex' ? await readFile(files.final, 'utf8').catch(() => undefined) : undefined;
     const output = parseOutput(config.provider, result.stdout, final);
     // Neither CLI says which effort it used; a known default stands in when none was given.

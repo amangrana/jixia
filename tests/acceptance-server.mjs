@@ -30,17 +30,17 @@ await mkdir(join(root, 'data', 'work'), { recursive: true });
 const lock = await acquireDataLock(join(root, 'data'), { port: Number(process.argv[2] ?? 4600) });
 process.on('exit', () => lock.release());
 process.on('SIGINT', () => process.exit(0));
-for (const name of ['system.md', 'compact.md']) await copyFile(join(project, 'prompts', name), join(root, 'prompts', name));
+for (const name of ['system.md', 'compact.md', 'discussion.md']) await copyFile(join(project, 'prompts', name), join(root, 'prompts', name));
 
 const config = resolveConfig({
-  bots: { claude: { provider: 'claude', model: 'haiku', effort: 'low' }, chatgpt: { provider: 'codex', model: 'gpt-6-luna', effort: 'low' } },
+  bots: { claude: { provider: 'claude', model: 'haiku', effort: 'low' }, chatgpt: { provider: 'codex', model: 'gpt-6-luna', effort: 'low' }, gemini: { provider: 'agy', model: 'gemini-4-carbon', effort: 'low' } },
   compact: { thresholdTokens: 2500, keepRounds: 3, maxSummaryTokens: 1500 },
   cliTimeoutSeconds: 180,
 });
-const logins = { claude: await checkLogin('claude'), chatgpt: await checkLogin('codex') };
+const logins = { claude: await checkLogin('claude'), chatgpt: await checkLogin('codex'), gemini: await checkLogin('agy') };
 const broken = process.argv[4] === 'break-models';
 const models = await loadModels({
-  cachePath: join(root, 'data', 'models.json'), providers: ['claude', 'codex'], workDir: join(root, 'data', 'work'),
+  cachePath: join(root, 'data', 'models.json'), providers: ['claude', 'codex', 'agy'], workDir: join(root, 'data', 'work'),
   ...(broken ? { run: async () => { throw new Error('验收用：模拟查询失败'); } } : {}),
 });
 const groups = await Groups.open({ root, config, logins, models });

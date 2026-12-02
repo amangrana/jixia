@@ -1,3 +1,4 @@
+import { AGY_USAGE_ARGS } from './auth.ts';
 import { CLAUDE_CONTROL_ARGS } from './models.ts';
 import type { Provider } from './cli.ts';
 import type { OpenRpc, RunQuery } from './models.ts';
@@ -8,7 +9,13 @@ import type { OpenRpc, RunQuery } from './models.ts';
 // Both reads go through interfaces the CLIs do not promise to keep.
 
 export type QuotaWindow = { usedPercent: number; /** ISO time, when the CLI says. */ resetsAt?: string };
-export type Quota = { fiveHour?: QuotaWindow; weekly?: QuotaWindow };
+/**
+ * `fiveHour` and `weekly` are what a discussion's usage guard reads. A CLI that
+ * counts several model groups separately (Antigravity) lists them in `groups`;
+ * the two windows are then the most-used of each kind across the groups.
+ */
+export type QuotaGroup = { name: string; fiveHour?: QuotaWindow; weekly?: QuotaWindow };
+export type Quota = { fiveHour?: QuotaWindow; weekly?: QuotaWindow; groups?: QuotaGroup[] };
 export type QuotaState = {
   /** The last values read; kept when a later read fails. */
   quota?: Quota;
@@ -70,7 +77,40 @@ export function parseCodexUsage(result: unknown): Quota {
   return nonEmpty(quota);
 }
 
+type AgyBucket = { window?: unknown; remaining_fraction?: unknown; reset_time?: unknown };
+/** `agy --output-format json -p=/usage`: model groups, each with a 5-hour and a weekly bucket, reported as the share remaining. */
+export function parseAgyUsage(stdout: string): Quota {
+  let data: { groups?: { name?: unknown; buckets?: AgyBucket[] }[] } | undefined;
+  for (const line of stdout.split(/\r?\n/)) {
+    try { const parsed = JSON.parse(line); if (parsed?.command?.name === 'usage') data = parsed.command.data; } catch { /* not the JSON line */ }
+  }
+  if (!Array.isArray(data?.groups)) throw new Error('Antigravity 没有返回额度数据');
+  const groups: QuotaGroup[] = [];
+  for (const group of data.groups) {
+    if (typeof group?.name !== 'string' || !Array.isArray(group.buckets)) continue;
+    const entry: QuotaGroup = { name: group.name };
+    for (const bucket of group.buckets) {
+      if (typeof bucket?.remaining_fraction !== 'number') continue;
+      // An untouched bucket reports a reset time of 1970: no reset is due.
+      const reset = typeof bucket.reset_time === 'string' && Date.parse(bucket.reset_time) > 0 ? bucket.reset_time : undefined;
+      const parsed = window((1 - bucket.remaining_fraction) * 100, reset);
+      if (!parsed) continue;
+      if (bucket.window === '5h') entry.fiveHour = parsed;
+      else if (bucket.window === 'weekly') entry.weekly = parsed;
+    }
+    if (entry.fiveHour || entry.weekly) groups.push(entry);
+  }
+  const most = (key: 'fiveHour' | 'weekly') => groups.map(group => group[key]).filter((w): w is QuotaWindow => !!w).sort((a, b) => b.usedPercent - a.usedPercent)[0];
+  const fiveHour = most('fiveHour'), weekly = most('weekly');
+  return nonEmpty({ ...(fiveHour ? { fiveHour } : {}), ...(weekly ? { weekly } : {}), groups });
+}
+
 export async function queryQuota(provider: Provider, deps: { run: RunQuery; openCodex: OpenRpc }): Promise<Quota> {
+  if (provider === 'agy') {
+    const result = await deps.run('agy', AGY_USAGE_ARGS, '');
+    if (result.timedOut) throw new Error('查询超时');
+    return parseAgyUsage(result.stdout);
+  }
   if (provider === 'claude') {
     const result = await deps.run('claude', CLAUDE_CONTROL_ARGS, CLAUDE_USAGE + '\n');
     if (result.timedOut) throw new Error('查询超时');
@@ -90,14 +130,18 @@ export const QUOTA_INTERVAL_MS = 5 * 60 * 1000;
  * keeps the previous values and records why. `refresh` while a read is in
  * flight joins it, so a burst of clicks starts only one.
  */
-export function createQuotaMonitor(options: { providers: Provider[]; deps: { run: RunQuery; openCodex: OpenRpc }; intervalMs?: number; now?: () => Date }) {
-  const providers = [...new Set(options.providers)];
+export function createQuotaMonitor(options: { providers: Provider[] | (() => Provider[]); deps: { run: RunQuery; openCodex: OpenRpc }; intervalMs?: number; now?: () => Date }) {
+  // A function when the set can change: bots can be switched on and off.
+  const current = () => [...new Set(typeof options.providers === 'function' ? options.providers() : options.providers)];
   const states: Partial<Record<Provider, QuotaState>> = {};
   const listeners = new Set<(states: Partial<Record<Provider, QuotaState>>) => void>();
   let running: Promise<void> | undefined;
   let timer: NodeJS.Timeout | undefined;
   const snapshot = () => structuredClone(states);
   const read = async () => {
+    const providers = current();
+    // A CLI no longer read (its bots were switched off) drops out of the readings.
+    for (const provider of Object.keys(states) as Provider[]) if (!providers.includes(provider)) delete states[provider];
     await Promise.all(providers.map(async provider => {
       const previous = states[provider];
       try {

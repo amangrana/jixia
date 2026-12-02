@@ -1,7 +1,7 @@
 import { appendFile, mkdir, open, readFile, rename, truncate, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { resolveTargets } from './routing.ts';
+import { mentionedBots, resolveTargets } from './routing.ts';
 import { estimateTokens } from './tokens.ts';
 import type { ApplyMemory, MemoryRequest } from './memory.ts';
 
@@ -42,12 +42,17 @@ export type SchedulerEvent =
   | { type: 'queue'; queue: PendingMessage[] }
   | { type: 'round'; round: RoundState | null };
 export type DiscussionOptions = {
-  /** Writes the summary when it took part; otherwise the first bot that answered does. */
-  defaultWriter: string;
+  /** Writes the summary when it took part; otherwise the first bot that answered does. A function when it can change (a bot switched off). */
+  defaultWriter: string | (() => string);
   /** Asked before each new step and before the summary; a reason means stop (e.g. a usage limit nearly reached). */
   canContinue?: (bots: string[]) => string | undefined;
 };
-export type SchedulerOptions = { prepare?: Prepare; maxMessageTokens?: number; applyMemory?: ApplyMemory; onEvent?: (event: SchedulerEvent) => void; discussion?: DiscussionOptions };
+/**
+ * `isOn` says whether a bot is switched on right now. Asked when a round starts
+ * and before each discussion step: a bot switched off is not called, and a
+ * message that named it one by one gets a notice instead. Absent means all on.
+ */
+export type SchedulerOptions = { prepare?: Prepare; maxMessageTokens?: number; applyMemory?: ApplyMemory; onEvent?: (event: SchedulerEvent) => void; discussion?: DiscussionOptions; isOn?: (bot: string) => boolean };
 /** The group was deleted; nothing more can be done in it. */
 export class GroupRetiredError extends Error {
   constructor() { super('这个群已删除'); this.name = 'GroupRetiredError'; }
@@ -81,6 +86,7 @@ export class Scheduler {
   #maxMessageTokens: number;
   #applyMemory: ApplyMemory | undefined;
   #discussion: DiscussionOptions | undefined;
+  #isOn: (bot: string) => boolean;
   // Set by stopDiscussion() for the round in progress. Not journaled: a restart ends the round anyway.
   #stopRequested = false;
   #onEvent: ((event: SchedulerEvent) => void) | undefined;
@@ -104,6 +110,7 @@ export class Scheduler {
     this.#maxMessageTokens = options.maxMessageTokens ?? DEFAULT_MAX_MESSAGE_TOKENS;
     this.#applyMemory = options.applyMemory;
     this.#discussion = options.discussion;
+    this.#isOn = options.isOn ?? (() => true);
     this.#onEvent = options.onEvent;
   }
 
@@ -321,12 +328,21 @@ export class Scheduler {
         const next = this.#queue[0];
         if (!next) return undefined;
         this.#stopRequested = false;
-        await this.#record({ kind: 'start', message: next, user: { seq: this.#nextSeq, id: next.id, ts: new Date().toISOString(), from: 'user', type: 'user', content: next.content } });
-        return structuredClone(next);
+        // Bots switched off are left out from the start, so the journal says
+        // who this round was really for. A message that named an off bot one
+        // by one says so in the group.
+        const on = next.targets.filter(bot => this.#isOn(bot));
+        const named = mentionedBots(next.content, Object.keys(this.#bots)).filter(bot => !on.includes(bot));
+        const started: PendingMessage = { ...next, targets: on };
+        await this.#record({ kind: 'start', message: started, user: { seq: this.#nextSeq, id: next.id, ts: new Date().toISOString(), from: 'user', type: 'user', content: next.content } });
+        if (named.length) await this.#notice(`${named.join('、')} 已关闭，没有发给${named.length > 1 ? '它们' : '它'}`);
+        if (!on.length && !named.length) await this.#notice('没有开着的 bot');
+        return { message: structuredClone(started), wanted: next.targets.length };
       });
       if (!message) return;
-      const first = await this.#runStep(message, message.targets, this.#active?.step);
-      if (message.discuss !== undefined) await this.#discuss(message, first);
+      // Every bot it was for may be switched off: then only the notice above is said.
+      const first = message.message.targets.length ? await this.#runStep(message.message, message.message.targets, this.#active?.step) : new Map<string, { ok: boolean; moreToSay: boolean }>();
+      if (message.message.discuss !== undefined && message.message.targets.length) await this.#discuss(message.message, first, message.wanted);
       await this.#serial(() => this.#record({ kind: 'finish' }));
     }
   }
@@ -395,14 +411,16 @@ export class Scheduler {
   }
 
   // After the first answers: more steps until a limit says stop, then a summary.
-  async #discuss(message: PendingMessage, first: Map<string, { ok: boolean; moreToSay: boolean }>): Promise<void> {
-    if (message.targets.length < 2) { await this.#serial(() => this.#notice('只有一个 bot，不讨论')); return; }
+  // `wanted` is how many bots the message was for before switched-off ones were left out.
+  async #discuss(message: PendingMessage, first: Map<string, { ok: boolean; moreToSay: boolean }>, wanted = message.targets.length): Promise<void> {
+    if (message.targets.length < 2) { await this.#serial(() => this.#notice(wanted >= 2 ? '开着的 bot 不到两个，不讨论' : '只有一个 bot，不讨论')); return; }
     const rounds = message.discuss! + 1;
     const answered = new Set([...first].filter(([, outcome]) => outcome.ok).map(([bot]) => bot));
     let last = first;
     let stopped: string | undefined;
     for (let round = 2; round <= rounds; round++) {
-      const bots = message.targets.filter(bot => last.get(bot)?.ok);
+      // A bot switched off during the discussion takes no further part.
+      const bots = message.targets.filter(bot => last.get(bot)?.ok && this.#isOn(bot));
       if (this.#stopRequested) stopped = '已按你的要求停止讨论';
       else if (bots.length < 2) stopped = '能继续讨论的 bot 不到两个';
       // The first answers say nothing about the discussion, so at least one step always runs.
@@ -415,7 +433,9 @@ export class Scheduler {
     }
     if (stopped) await this.#serial(() => this.#notice(`讨论提前结束：${stopped}`));
     // The summary: by the default writer if it took part, else by the first bot that did.
-    const writer = this.#discussion && answered.has(this.#discussion.defaultWriter) ? this.#discussion.defaultWriter : message.targets.find(bot => answered.has(bot));
+    const preferred = typeof this.#discussion?.defaultWriter === 'function' ? this.#discussion.defaultWriter() : this.#discussion?.defaultWriter;
+    const able = (bot: string) => answered.has(bot) && this.#isOn(bot);
+    const writer = preferred !== undefined && able(preferred) ? preferred : message.targets.find(able);
     if (!writer) { await this.#serial(() => this.#notice('没有 bot 成功参与讨论，不写小结')); return; }
     const blocked = this.#discussion?.canContinue?.([writer]);
     if (blocked) { await this.#serial(() => this.#notice(`不写小结：${blocked}`)); return; }

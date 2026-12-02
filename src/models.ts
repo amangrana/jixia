@@ -90,6 +90,36 @@ export function parseClaudeModels(stdout: string): Catalog {
   throw new Error('Claude Code 的初始化响应里没有模型列表');
 }
 
+// Antigravity puts the effort at the end of a model's ID; the dropdowns show it as one model with its levels.
+const AGY_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
+const AGY_LEVEL = new RegExp(`^(.+)-(${AGY_EFFORTS.join('|')})$`);
+
+/**
+ * `agy models`: one "ID<tab>display name" per line, e.g.
+ * "gemini-4-carbon-low<tab>Gemini 4 Carbon (Low)". IDs that end in a level are
+ * merged into one model offering those levels; others (the Orchestrators)
+ * stand alone without levels. Antigravity does not say which is its default.
+ */
+export function parseAgyModels(stdout: string): Catalog {
+  const models: ModelInfo[] = [];
+  for (const line of stdout.split(/\r?\n/)) {
+    const [rawId, rawName] = line.split('\t');
+    const id = rawId?.trim();
+    if (!isToken(id)) continue;
+    const level = AGY_LEVEL.exec(id);
+    const base = level ? level[1] : id;
+    const name = (rawName?.trim() || id).replace(/\s*\((?:Low|Medium|High|XHigh|Max)\)$/i, '');
+    let model = models.find(entry => entry.id === base);
+    if (!model) { model = { id: base, name, efforts: [] }; models.push(model); }
+    if (level && !model.efforts.includes(level[2])) model.efforts.push(level[2]);
+  }
+  for (const model of models) model.efforts.sort((a, b) => AGY_EFFORTS.indexOf(a) - AGY_EFFORTS.indexOf(b));
+  if (!models.length) throw new Error('agy models 没有列出可选的模型');
+  // With no model chosen, offer only the levels every model that has levels accepts.
+  const levelled = models.filter(model => model.efforts.length);
+  return { models, defaultEfforts: levelled.length ? levelled[0].efforts.filter(effort => levelled.every(model => model.efforts.includes(effort))) : [] };
+}
+
 export type RunQuery = (executable: string, args: string[], input: string) => Promise<{ stdout: string; exitCode: number | null; timedOut: boolean }>;
 /** One JSON-RPC session with `codex app-server`. */
 export type RpcSession = { request: (method: string, params: unknown) => Promise<unknown>; close: () => void };
@@ -147,6 +177,11 @@ async function queryCodex(open: OpenRpc): Promise<Catalog> {
 
 export async function queryModels(provider: Provider, deps: { run: RunQuery; openCodex: OpenRpc }): Promise<Catalog> {
   if (provider === 'codex') return queryCodex(deps.openCodex);
+  if (provider === 'agy') {
+    const result = await deps.run('agy', ['models'], '');
+    if (result.timedOut) throw new Error('查询超时');
+    return parseAgyModels(result.stdout);
+  }
   // No prompt follows the control request; the CLI answers it and exits when stdin closes.
   // Same setting isolation as the real calls, so "default" means what jixia's calls get.
   const result = await deps.run('claude', CLAUDE_CONTROL_ARGS, CLAUDE_INIT + '\n');
@@ -156,7 +191,7 @@ export async function queryModels(provider: Provider, deps: { run: RunQuery; ope
 }
 
 type Saved = Partial<Record<Provider, Catalog & { updatedAt: string }>>;
-const NAME: Record<Provider, string> = { claude: 'Claude Code', codex: 'Codex' };
+const NAME: Record<Provider, string> = { claude: 'Claude Code', codex: 'Codex', agy: 'Antigravity' };
 const isTokens = (value: unknown): value is string[] => Array.isArray(value) && value.every(isToken);
 
 // The saved file is only trusted as far as it still has the expected shape.
@@ -178,7 +213,7 @@ export async function loadModels(options: { cachePath: string; providers: Provid
   try { saved = JSON.parse(await readFile(options.cachePath, 'utf8')) as Saved; } catch { /* first start, or an unreadable file: start empty */ }
   if (typeof saved !== 'object' || saved === null) saved = {};
   const deps = { run: options.run ?? defaultRun(options.workDir), openCodex: options.openCodex ?? openCodexAppServer(options.workDir) };
-  const lists: Record<Provider, ModelList> = { claude: { models: [], defaultEfforts: [] }, codex: { models: [], defaultEfforts: [] } };
+  const lists: Record<Provider, ModelList> = { claude: { models: [], defaultEfforts: [] }, codex: { models: [], defaultEfforts: [] }, agy: { models: [], defaultEfforts: [] } };
   let changed = false;
   await Promise.all([...new Set(options.providers)].map(async provider => {
     try {

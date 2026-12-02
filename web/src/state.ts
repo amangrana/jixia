@@ -8,7 +8,10 @@ export type RoundState = { messageId: string; userSeq: number; pending: string[]
 export type GroupInfo = { id: string; name: string; createdAt: string };
 export type ModelInfo = { id: string; name: string; efforts: string[]; defaultEffort?: string };
 export type ModelList = { models: ModelInfo[]; defaultEfforts: string[]; defaultModel?: { id: string; name: string }; defaultEffort?: string; note?: string };
-export type BotStatus = { name: string; provider: string; enabled: boolean; login: { kind: string; detail: string }; models: ModelList };
+/** `enabled`: passed the login check at startup. `on`: switched on in the sidebar (for every group). */
+export type BotStatus = { name: string; provider: string; enabled: boolean; on: boolean; login: { kind: string; detail: string }; models: ModelList };
+/** A bot that will actually answer: logged in and switched on. */
+export const usable = (bot: BotStatus) => bot.enabled && bot.on !== false;
 /** What each bot is asked to use in a group. A missing field means the CLI decides. */
 export type Choice = { model?: string; effort?: string };
 export type Selection = Record<string, Choice>;
@@ -18,7 +21,9 @@ export type ChoiceChange = { model?: string | null; effort?: string | null };
 
 export type MemoryFile = { name: string; content: string; version: string; tokens: number; limit: number };
 export type QuotaWindow = { usedPercent: number; resetsAt?: string };
-export type QuotaState = { quota?: { fiveHour?: QuotaWindow; weekly?: QuotaWindow }; checkedAt?: string; error?: string };
+/** `groups`: a CLI that counts model groups separately (Antigravity) lists each one. */
+export type QuotaGroup = { name: string; fiveHour?: QuotaWindow; weekly?: QuotaWindow };
+export type QuotaState = { quota?: { fiveHour?: QuotaWindow; weekly?: QuotaWindow; groups?: QuotaGroup[] }; checkedAt?: string; error?: string };
 export type Quotas = Record<string, QuotaState>;
 
 export type ServerEvent =
@@ -30,6 +35,7 @@ export type ServerEvent =
   | { group: string; type: 'error'; message: string }
   | { type: 'groups'; groups: GroupInfo[] }
   | { type: 'quota'; quotas: Quotas }
+  | { type: 'bots'; bots: BotStatus[] }
   | { type: 'memory'; name: string };
 
 export type GroupState = {
@@ -141,6 +147,7 @@ export function reducer(state: State, action: Action): State {
       const event = action.event;
       if (event.type === 'groups') return reducer(state, { type: 'groups', groups: event.groups });
       if (event.type === 'quota') return { ...state, quotas: event.quotas };
+      if (event.type === 'bots') return { ...state, bots: event.bots };
       if (event.type === 'memory') return { ...state, memoryChanges: { ...state.memoryChanges, [event.name]: (state.memoryChanges[event.name] ?? 0) + 1 } };
       const id = event.group;
       switch (event.type) {

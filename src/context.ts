@@ -108,7 +108,8 @@ export type ContextSources = {
   summaryPath: string;
   recordsPath: string;
   bots: readonly string[];
-  defaultWriter: string;
+  /** A function when it can change: a bot switched off hands the job to the next one. */
+  defaultWriter: string | (() => string);
   maxPromptTokens?: number;
   /** prompts/discussion.md: a "# 讨论回合" part and a "# 小结" part. Needed only for discussions. */
   discussionPath?: string;
@@ -147,7 +148,7 @@ export function createPreparer(sources: ContextSources): Prepare {
     try { checkSummary(summary, history); }
     catch (error) { throw new Error(`${(error as Error).message}。请修正或删除 ${sources.summaryPath}（删除后改用全部原文）`); }
     // Discussion steps after the first answers never write memory.
-    const writer = later ? '' : designatedWriter(message.targets, sources.defaultWriter);
+    const writer = later ? '' : designatedWriter(message.targets, typeof sources.defaultWriter === 'function' ? sources.defaultWriter() : sources.defaultWriter);
     return Object.fromEntries(message.targets.map((bot, index) => {
       const self = selves[index];
       if (self.status === 'rejected') return [bot, { error: `无法读取 ${bot} 的各自记忆：${self.reason instanceof Error ? self.reason.message : String(self.reason)}` }];

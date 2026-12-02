@@ -3,7 +3,7 @@ import type { FormEvent, KeyboardEvent } from 'react';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { api, ApiError } from './api.ts';
-import { ageText, appendToDraft, estimateTokens, isDirty, loadLatest, memoryArrived, memoryLabel, completeMention, counters, defaultLabels, effortsFor, groupState, initialState, mentionAt, mentionOptions, quotaLevel, reducer, resetText, discussionCalls, discussionStatus, stepLabel } from './state.ts';
+import { usable as isUsable, ageText, appendToDraft, estimateTokens, isDirty, loadLatest, memoryArrived, memoryLabel, completeMention, counters, defaultLabels, effortsFor, groupState, initialState, mentionAt, mentionOptions, quotaLevel, reducer, resetText, discussionCalls, discussionStatus, stepLabel } from './state.ts';
 import type { BotStatus, ChatMessage, Choice, ChoiceChange, GroupState, MemoryEntry, MemoryFile, PendingMessage, QuotaState, Selection, ServerEvent, State, Switches } from './state.ts';
 
 // Unsent text per group. Kept in this browser so a reload does not lose it.
@@ -120,7 +120,11 @@ export function App() {
   );
   return (
     <div className="app">
-      <Sidebar state={state} onExit={exitApp} memoryOpen={view === 'memory'} onMemory={() => { if (view === 'memory') leaveMemory(); else setView('memory'); }}
+      <Sidebar state={state} onExit={exitApp} onToggleBot={async (bot, on) => {
+        // The new list also arrives by push; applying the reply covers a dropped connection.
+        try { dispatch({ type: 'bots', bots: (await api.setBot(bot, on)).bots }); }
+        catch (error) { toast(errorText(error)); }
+      }} memoryOpen={view === 'memory'} onMemory={() => { if (view === 'memory') leaveMemory(); else setView('memory'); }}
         onSelect={id => { if (leaveMemory()) dispatch({ type: 'select', id }); }} onCreate={async name => {
         if (!leaveMemory()) return false;
         try { const { group } = await api.createGroup(name); dispatch({ type: 'select', id: group.id }); return true; }
@@ -157,8 +161,9 @@ export function App() {
   );
 }
 
-function Sidebar({ state, onSelect, onCreate, onRefreshQuota, refreshing, memoryOpen, onMemory, onExit }: {
+function Sidebar({ state, onSelect, onCreate, onRefreshQuota, refreshing, memoryOpen, onMemory, onExit, onToggleBot }: {
   state: State; onSelect: (id: string) => void; onCreate: (name: string) => Promise<boolean>; onRefreshQuota: () => void; refreshing: boolean;
+  onToggleBot: (bot: string, on: boolean) => void;
   memoryOpen: boolean; onMemory: () => void; onExit: () => void;
 }) {
   const [name, setName] = useState('');
@@ -201,10 +206,17 @@ function Sidebar({ state, onSelect, onCreate, onRefreshQuota, refreshing, memory
         )}
         <ul aria-label="bot 状态">
           {state.bots.map(bot => (
-            <li key={bot.name} className={bot.enabled ? 'bot' : 'bot off'}>
-              <span className="bot-line"><span className="dot" /> @{bot.name}<span className="bot-state">{bot.enabled ? '可用' : '未启用'}</span></span>
+            <li key={bot.name} className={isUsable(bot) ? 'bot' : 'bot off'}>
+              <span className="bot-line">
+                <span className="dot" /> @{bot.name}
+                <span className="bot-state">{!bot.enabled ? '未启用' : bot.on ? '可用' : '已关闭'}</span>
+                {/* On or off for every group; an off bot answers nothing until switched back on. */}
+                <label className="bot-switch" title={bot.on ? '关掉后所有群都不再叫它' : '打开后所有群都会叫它'}>
+                  <input type="checkbox" role="switch" checked={bot.on} onChange={event => onToggleBot(bot.name, event.target.checked)} aria-label={`${bot.name} 开关`} />
+                </label>
+              </span>
               {!bot.enabled && <span className="bot-detail">{bot.login.detail}</span>}
-              {state.quotas[bot.provider] && <QuotaBars state={state.quotas[bot.provider]} />}
+              {bot.on && state.quotas[bot.provider] && <QuotaBars state={state.quotas[bot.provider]} />}
             </li>
           ))}
         </ul>
@@ -219,15 +231,23 @@ function QuotaBars({ state }: { state: QuotaState }) {
   const now = new Date();
   if (!state.quota) return <span className="bot-detail quota-missing" title={state.error}>额度查不到{state.error ? `：${state.error}` : ''}</span>;
   const stale = Boolean(state.error);
-  const rows = [['5 小时', state.quota.fiveHour], ['每周', state.quota.weekly]] as const;
+  // A CLI with separate model groups (Antigravity) shows each group's two windows under its name.
+  const sections = state.quota.groups?.length
+    ? state.quota.groups.map(group => ({ title: group.name as string | undefined, fiveHour: group.fiveHour, weekly: group.weekly }))
+    : [{ title: undefined, fiveHour: state.quota.fiveHour, weekly: state.quota.weekly }];
   return (
     <div className={stale ? 'quota stale' : 'quota'} title={stale ? `最近一次查询失败：${state.error}` : undefined}>
-      {rows.map(([label, window]) => window && (
-        <div key={label} className={`quota-row ${quotaLevel(window.usedPercent)}`}>
-          <div className="quota-text"><span>{label} · 已用 {window.usedPercent}%</span><span>{resetText(window.resetsAt, now)}</span></div>
-          <div className="quota-bar" role="progressbar" aria-label={`${label}已用`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={window.usedPercent}>
-            <span style={{ width: `${window.usedPercent}%` }} />
-          </div>
+      {sections.map(section => (
+        <div key={section.title ?? ''} className="quota-section">
+          {section.title && <div className="quota-group">{section.title}</div>}
+          {([['5 小时', section.fiveHour], ['每周', section.weekly]] as const).map(([label, window]) => window && (
+            <div key={label} className={`quota-row ${quotaLevel(window.usedPercent)}`}>
+              <div className="quota-text"><span>{label} · 已用 {window.usedPercent}%</span><span>{resetText(window.resetsAt, now)}</span></div>
+              <div className="quota-bar" role="progressbar" aria-label={`${section.title ? `${section.title} ` : ''}${label}已用`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={window.usedPercent}>
+                <span style={{ width: `${window.usedPercent}%` }} />
+              </div>
+            </div>
+          ))}
         </div>
       ))}
       {stale && <div className="quota-age">{ageText(state.checkedAt, now)}的数据，最近一次查询失败</div>}
@@ -282,7 +302,7 @@ function Chat({ id, name, group, bots, discussionDefaults, draft, setDraft, toas
   const [discuss, setDiscuss] = useState(false);
   const [rounds, setRoundsState] = useState(() => loadRounds(id) ?? discussionDefaults.rounds);
   const setRounds = (value: number) => { setRoundsState(value); saveRounds(id, value); };
-  const usableCount = bots.filter(bot => bot.enabled).length;
+  const usableCount = bots.filter(isUsable).length;
   const send = async () => {
     const content = draft.trim();
     if (!content) return;
@@ -306,7 +326,7 @@ function Chat({ id, name, group, bots, discussionDefaults, draft, setDraft, toas
   const [composing, setComposing] = useState(false);
   const [dismissedAt, setDismissedAt] = useState<number | null>(null);
   const [highlighted, setHighlighted] = useState(0);
-  const usable = bots.filter(bot => bot.enabled).map(bot => bot.name);
+  const usable = bots.filter(isUsable).map(bot => bot.name);
   const mention = composing ? null : mentionAt(draft, caret);
   const options = mention && mention.start !== dismissedAt ? mentionOptions(usable, mention.query) : [];
   const listOpen = options.length > 0;
@@ -364,7 +384,7 @@ function Chat({ id, name, group, bots, discussionDefaults, draft, setDraft, toas
     finally { setLoadingOlder(false); }
   };
 
-  const enabled = bots.filter(bot => bot.enabled).map(bot => `@${bot.name}`);
+  const enabled = bots.filter(isUsable).map(bot => `@${bot.name}`);
   return (
     <>
       <header className="chat-header">
@@ -456,7 +476,7 @@ function ModelPickers({ bots, selection, disabled, onPick, switches, onSwitch }:
   bots: BotStatus[]; selection: Selection; disabled: boolean; onPick: (bot: string, change: ChoiceChange) => void;
   switches: Switches | null; onSwitch: (change: Partial<Switches>) => void;
 }) {
-  const usable = bots.filter(bot => bot.enabled);
+  const usable = bots.filter(isUsable);
   if (!usable.length) return null;
   return (
     <div className="pickers" aria-label="每个 bot 用的模型">

@@ -24,7 +24,8 @@ import type { Bot, SchedulerEvent } from './scheduler.ts';
 // and the bots. Everything the HTTP layer does goes through here.
 
 export type GroupInfo = { id: string; name: string; createdAt: string };
-export type BotStatus = { name: string; provider: string; enabled: boolean; login: LoginStatus; models: ModelList };
+/** `enabled`: passed the startup login check. `on`: switched on in the sidebar. A bot is called only when both hold. */
+export type BotStatus = { name: string; provider: string; enabled: boolean; on: boolean; login: LoginStatus; models: ModelList };
 /** What one bot is asked to use in a group. A missing field means "let the CLI decide". */
 export type Choice = { model?: string; effort?: string };
 export type Selection = Record<string, Choice>;
@@ -36,6 +37,7 @@ export type AppEvent =
   | { group: string; type: 'switches'; switches: Switches }
   | { group: string; type: 'error'; message: string }
   | { type: 'groups'; groups: GroupInfo[] }
+  | { type: 'bots'; bots: BotStatus[] }
   | { type: 'memory'; name: string };
 
 export class GroupNotFoundError extends Error {
@@ -103,6 +105,9 @@ export class Groups {
   // Per group, the last model change in flight; the next one waits for it.
   #selecting = new Map<string, Promise<unknown>>();
   #listeners = new Set<(event: AppEvent) => void>();
+  // Which bots are switched off, for all groups. Saved in data/bots.json; a bot not in it is on.
+  #off = new Set<string>();
+  #switching: Promise<unknown> = Promise.resolve();
 
   private constructor(options: GroupsOptions) {
     this.#options = options;
@@ -111,14 +116,14 @@ export class Groups {
     const { config } = options;
     this.memory = createMemory({
       commonPath: join(this.#dir.memory, 'common.md'), selfPath: bot => join(this.#dir.memory, `${bot}.md`),
-      defaultWriter: config.defaultWriter, maxMemoryTokens: config.maxMemoryTokens, bots: Object.keys(config.bots),
+      defaultWriter: () => this.defaultWriter, maxMemoryTokens: config.maxMemoryTokens, bots: Object.keys(config.bots),
     });
     this.#applyMemory = this.memory.apply;
     // The memory page refreshes a file when it changes, whoever wrote it.
     this.memory.subscribe(name => this.#emit({ type: 'memory', name }));
     this.#statuses = Object.entries(config.bots).map(([name, bot]) => {
       const login = options.logins[name] ?? { kind: 'unknown' as const, detail: '没有登录检查结果' };
-      return { name, provider: bot.provider, enabled: !config.requireSubscription || login.kind === 'subscription', login, models: options.models?.[bot.provider] ?? { models: [], defaultEfforts: [] } };
+      return { name, provider: bot.provider, enabled: !config.requireSubscription || login.kind === 'subscription', on: true, login, models: options.models?.[bot.provider] ?? { models: [], defaultEfforts: [] } };
     });
     const limit = createLimiter(config.maxParallelCli);
     this.#bots = options.bots ?? Object.fromEntries(this.#statuses.map(status => {
@@ -142,6 +147,11 @@ export class Groups {
   static async open(options: GroupsOptions): Promise<Groups> {
     const groups = new Groups(options);
     for (const directory of Object.values(groups.#dir)) await mkdir(directory, { recursive: true });
+    // Unknown names (a bot since removed from config.yaml) are ignored; an unreadable file means all on.
+    try {
+      const saved = JSON.parse(await readFile(groups.#botsFile, 'utf8')) as { off?: unknown };
+      if (Array.isArray(saved.off)) for (const name of saved.off) if (typeof name === 'string' && name in options.config.bots) groups.#off.add(name);
+    } catch { /* first start: all on */ }
     for (const entry of await readdir(groups.#dir.groups, { withFileTypes: true })) {
       if (!entry.isDirectory() || !GROUP_ID.test(entry.name)) continue;
       try {
@@ -171,7 +181,43 @@ export class Groups {
     for (const listener of this.#listeners) try { listener(event); } catch { /* listener's problem */ }
   }
 
-  get bots(): BotStatus[] { return structuredClone(this.#statuses); }
+  get bots(): BotStatus[] { return this.#statuses.map(status => ({ ...structuredClone(status), on: !this.#off.has(status.name) })); }
+
+  get #botsFile(): string { return join(this.#options.root, 'data', 'bots.json'); }
+
+  /** Whether this bot is switched on in the sidebar. */
+  isOn(bot: string): boolean { return !this.#off.has(bot); }
+
+  /**
+   * Writes common memory and the discussion summary when no single bot was
+   * named: the configured default writer, or while it is switched off, the
+   * first bot in config.yaml that is on.
+   */
+  get defaultWriter(): string {
+    const configured = this.#options.config.defaultWriter;
+    if (this.isOn(configured)) return configured;
+    return Object.keys(this.#options.config.bots).find(name => this.isOn(name)) ?? configured;
+  }
+
+  /**
+   * Switches a bot on or off for every group. Applies to every round that
+   * starts afterwards, queued messages included; a running round keeps going.
+   * Changes run one at a time and survive a restart.
+   */
+  setBot(name: string, on: unknown): Promise<BotStatus[]> {
+    const run = this.#switching.then(async () => {
+      if (!(name in this.#options.config.bots)) throw new RangeError(`没有名为 ${name} 的 bot`);
+      if (typeof on !== 'boolean') throw new RangeError('on 必须是 true 或 false');
+      const off = new Set(this.#off);
+      if (on) off.delete(name); else off.add(name);
+      await replaceFile(this.#botsFile, JSON.stringify({ off: [...off] }, null, 2));
+      this.#off = off;
+      this.#emit({ type: 'bots', bots: this.bots });
+      return this.bots;
+    });
+    this.#switching = run.catch(() => {});
+    return run;
+  }
   /** Discussion steps after the first answers, unless a message says otherwise. */
   get discussionRounds(): number { return this.#options.config.discussion.rounds; }
 
@@ -325,12 +371,13 @@ export class Groups {
         systemPath: join(root, 'prompts', 'system.md'),
         commonPath: join(this.#dir.memory, 'common.md'), selfPath: bot => join(this.#dir.memory, `${bot}.md`),
         summaryPath: join(directory, 'summary.md'), recordsPath: join(directory, 'records.jsonl'),
-        bots: Object.keys(this.#bots), defaultWriter: config.defaultWriter, maxPromptTokens: config.maxPromptTokens,
+        bots: Object.keys(this.#bots), defaultWriter: () => this.defaultWriter, maxPromptTokens: config.maxPromptTokens,
         discussionPath: join(root, 'prompts', 'discussion.md'),
       }),
       applyMemory: this.#applyMemory,
       // The summary is written by the default writer; a usage limit nearly reached stops a discussion.
-      discussion: { defaultWriter: config.defaultWriter, canContinue: bots => this.#usageBlocks(bots) },
+      discussion: { defaultWriter: () => this.defaultWriter, canContinue: bots => this.#usageBlocks(bots) },
+      isOn: bot => this.isOn(bot),
       maxMessageTokens: config.maxMessageTokens,
       onEvent: event => {
         this.#emit({ group: id, ...event });

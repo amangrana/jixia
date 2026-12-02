@@ -103,6 +103,8 @@ export async function startServer(options: { groups: Groups; port: number; stati
       setTimeout(() => options.onExit!(force), 100);
       return { body: { exiting: true } };
     }
+    // Switches a bot on or off for every group; the change goes out over /ws as {type: "bots"}.
+    if (is('PUT', 'api', 'bots', null)) return { body: { bots: await groups.setBot(parts[2], (await readJson(request)).on) } };
     if (is('GET', 'api', 'memory')) return { body: { files: await groups.memory.list() } };
     if (is('PUT', 'api', 'memory', null)) {
       const body = await readJson(request);

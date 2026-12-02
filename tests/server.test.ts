@@ -175,7 +175,7 @@ test('groups, history and queued messages survive a restart, and the queue resum
 
 test('a bot whose CLI is not on a subscription login is never started, and says why', async t => {
   // No mock bots here: these are the real CLI-backed bots, both disabled by the login check.
-  const app = await start(t, { logins: { claude: { kind: 'api-key', detail: 'Claude Code 的登录方式是 console，不是订阅' }, chatgpt: { kind: 'unknown', detail: 'Codex 的登录类型无法确认' } } });
+  const app = await start(t, { config: { bots: { claude: { provider: 'claude' }, chatgpt: { provider: 'codex' } } }, logins: { claude: { kind: 'api-key', detail: 'Claude Code 的登录方式是 console，不是订阅' }, chatgpt: { kind: 'unknown', detail: 'Codex 的登录类型无法确认' } } });
   assert.deepEqual((await app.api('GET', '/api/status')).body.bots.map((b: Json) => [b.name, b.provider, b.enabled, b.login.kind]), [['claude', 'claude', false, 'api-key'], ['chatgpt', 'codex', false, 'unknown']]);
   const id = await app.newGroup();
   await app.api('POST', `/api/groups/${id}/messages`, { id: 'm1', content: '有人吗' });
@@ -494,4 +494,37 @@ test('exit: refused with the busy groups named while answering, done when forced
   assert.deepEqual((await post(server.port, '/api/exit', {})).body, { exiting: true });
   await until(() => exits.length === 2, 'the second exit');
   assert.deepEqual(exits, [true, false]);
+});
+
+test('a bot switched off over HTTP is off for every group, pushed to pages, kept across a restart, and hands common memory to the next bot', async t => {
+  const calls: string[] = [];
+  const bot = (name: string): Bot => async input => {
+    calls.push(`${name}:${input.message.id}`);
+    return { reply: name, memoryRequests: name === 'chatgpt' ? [{ target: 'common', op: 'append', content: `${input.message.id} 记一下` }] : [], moreToSay: false };
+  };
+  const bots = { claude: bot('claude'), chatgpt: bot('chatgpt') };
+  const config = { bots: { claude: { provider: 'claude' }, chatgpt: { provider: 'codex' } } };
+  const app = await start(t, { bots, config });
+  assert.deepEqual((await app.api('GET', '/api/status')).body.bots.map((b: Json) => [b.name, b.on]), [['claude', true], ['chatgpt', true]]);
+  const switched = await app.api('PUT', '/api/bots/claude', { on: false });
+  assert.deepEqual(switched.body.bots.map((b: Json) => [b.name, b.on]), [['claude', false], ['chatgpt', true]]);
+  assert(app.events.some(e => e.type === 'bots' && e.bots.find((b: Json) => b.name === 'claude').on === false));
+  assert.equal((await app.api('PUT', '/api/bots/nobody', { on: false })).body.code, 'bad-request');
+  assert.equal((await app.api('PUT', '/api/bots/claude', { on: 'no' })).body.code, 'bad-request');
+  assert.deepEqual(JSON.parse(await readFile(join(app.root, 'data', 'bots.json'), 'utf8')), { off: ['claude'] });
+
+  // claude, the default writer, is off: chatgpt writes common memory in a message to everyone.
+  const first = await app.newGroup('甲'), second = await app.newGroup('乙');
+  for (const [group, id] of [[first, 'm1'], [second, 'm2']]) await app.api('POST', `/api/groups/${group}/messages`, { id, content: '大家好' });
+  await until(async () => (await app.api('GET', `/api/groups/${second}`)).body.records.length >= 3 && (await app.api('GET', `/api/groups/${first}`)).body.round === null, 'both groups to answer');
+  assert.deepEqual(calls.sort(), ['chatgpt:m1', 'chatgpt:m2']);
+  assert.match(await readFile(join(app.root, 'data', 'memory', 'common.md'), 'utf8'), /m1 记一下/);
+
+  // After a restart claude is still off; switched back on, it answers again.
+  await app.close();
+  const again = await start(t, { bots, config, root: app.root });
+  assert.equal((await again.api('GET', '/api/status')).body.bots.find((b: Json) => b.name === 'claude').on, false);
+  await again.api('PUT', '/api/bots/claude', { on: true });
+  await again.api('POST', `/api/groups/${first}/messages`, { id: 'm3', content: '再问' });
+  await until(async () => calls.includes('claude:m3') && (await again.api('GET', `/api/groups/${first}`)).body.round === null, 'claude to answer again');
 });

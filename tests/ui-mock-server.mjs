@@ -39,22 +39,30 @@ const named = (run, fallback) => async input => {
 const MODELS = {
   claude: { defaultModel: { id: 'claude-opus-5-5', name: 'Opus 5.5' }, models: [{ id: 'fable', name: 'Fable 5.2', efforts: ['low', 'medium', 'high', 'xhigh', 'max'] }, { id: 'sonnet', name: 'Sonnet 5.5', efforts: ['low', 'medium', 'high', 'xhigh', 'max'] }, { id: 'claude-haiku-4-5-20251001', name: 'Haiku 4.5', efforts: [] }], defaultEfforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
   codex: { defaultModel: { id: 'gpt-6.1-sol', name: 'GPT-6.1-Sol' }, defaultEffort: 'low', models: [{ id: 'gpt-6.1-sol', name: 'GPT-6.1-Sol', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], defaultEffort: 'low' }, { id: 'gpt-6-luna', name: 'GPT-6-Luna', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], defaultEffort: 'medium' }], defaultEfforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], note: 'Codex 的模型列表没有更新（模拟），沿用 2026-11-14 查到的列表' },
+  agy: { models: [{ id: 'gemini-4-neon', name: 'Gemini 4 Neon', efforts: ['low', 'medium', 'high', 'xhigh'] }, { id: 'gemini-4-carbon', name: 'Gemini 4 Carbon', efforts: ['low', 'medium', 'high'] }, { id: 'claude-opus-5-5', name: 'Claude Opus 5.5', efforts: ['low', 'medium', 'high'] }], defaultEfforts: ['low', 'medium', 'high'] },
 };
 const config = resolveConfig({});
 const groups = await Groups.open({
   root, config,
   logins: Object.fromEntries(Object.keys(config.bots).map(name => [name, { kind: 'subscription', detail: '模拟 bot' }])),
-  bots: { claude: named(bot('claude', 900), 'claude-fable-5-2'), chatgpt: named(bot('chatgpt', 1800), '默认模型') },
+  bots: { claude: named(bot('claude', 900), 'claude-fable-5-2'), chatgpt: named(bot('chatgpt', 1800), '默认模型'), gemini: named(bot('gemini', 1300), '默认模型') },
   models: MODELS,
 });
 // Made-up usage: claude reads fine and climbs each refresh; codex reads once, then fails, to show a kept reading.
 let claudeUsed = 64, codexReads = 0;
 const inHours = hours => new Date(Date.now() + hours * 3600_000).toISOString();
-const quota = createQuotaMonitor({ providers: ['claude', 'codex'], deps: {
-  run: async () => { claudeUsed = Math.min(100, claudeUsed + 13); return { stdout: JSON.stringify({ type: 'control_response', response: { subtype: 'success', response: { rate_limits_available: true, rate_limits: { five_hour: { utilization: claudeUsed, resets_at: inHours(3) }, seven_day: { utilization: 15, resets_at: inHours(110) } } } } }), exitCode: 0, timedOut: false }; },
+// Like the app: only CLIs with a bot switched on are read; switching one on reads it at once.
+const quota = createQuotaMonitor({ providers: () => [...new Set(groups.bots.filter(bot => bot.on).map(bot => bot.provider))], deps: {
+  run: async executable => {
+    // Antigravity: two model groups, one untouched (its reset time is 1970).
+    if (executable === 'agy') return { stdout: JSON.stringify({ status: 'SUCCESS', command: { name: 'usage', data: { groups: [
+      { name: 'Gemini Models', buckets: [{ window: '5h', remaining_fraction: 0.62, reset_time: inHours(2) }, { window: 'weekly', remaining_fraction: 0.95, reset_time: inHours(150) }] },
+      { name: 'Claude and GPT models', buckets: [{ window: '5h', remaining_fraction: 1, reset_time: '1970-01-01T00:00:00Z' }, { window: 'weekly', remaining_fraction: 1, reset_time: '1970-01-01T00:00:00Z' }] },
+    ] } } }), exitCode: 0, timedOut: false }; claudeUsed = Math.min(100, claudeUsed + 13); return { stdout: JSON.stringify({ type: 'control_response', response: { subtype: 'success', response: { rate_limits_available: true, rate_limits: { five_hour: { utilization: claudeUsed, resets_at: inHours(3) }, seven_day: { utilization: 15, resets_at: inHours(110) } } } } }), exitCode: 0, timedOut: false }; },
   openCodex: async () => ({ request: async method => { if (method === 'initialize') return {}; if (codexReads++) throw new Error('模拟：查询超时'); return { rateLimits: { primary: { usedPercent: 20, windowDurationMins: 300, resetsAt: Date.now() / 1000 + 7200 }, secondary: { usedPercent: 17, windowDurationMins: 10080, resetsAt: Date.now() / 1000 + 400000 } } }; }, close: () => {} }),
 } });
 quota.start();
+groups.subscribe(event => { if (event.type === 'bots') void quota.refresh(); });
 const server = await startServer({ groups, port: Number(process.argv[2] ?? 4599), staticDir: join(project, 'web', 'dist'), quota, onExit: () => void stop() });
 console.log(`jixia UI (mock bots): http://127.0.0.1:${server.port}`);
 const stop = async () => { await server.close(); await rm(root, { recursive: true, force: true }); process.exit(0); };

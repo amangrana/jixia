@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { parse } from 'yaml';
 import { MODEL_TOKEN } from './models.ts';
 import { MAX_DISCUSSION_ROUNDS } from './scheduler.ts';
+import { PROVIDERS } from './cli.ts';
 import type { Provider } from './cli.ts';
 
 export type BotConfig = { provider: Provider; model?: string; effort?: string };
@@ -28,7 +29,7 @@ export type Config = {
 
 export const DEFAULT_CONFIG: Config = {
   port: 4517,
-  bots: { claude: { provider: 'claude' }, chatgpt: { provider: 'codex' } },
+  bots: { claude: { provider: 'claude' }, chatgpt: { provider: 'codex' }, gemini: { provider: 'agy' } },
   defaultWriter: 'claude',
   cliTimeoutSeconds: 300,
   maxParallelCli: 4,
@@ -67,7 +68,7 @@ export function resolveConfig(raw: unknown): Config {
     if (typeof bot !== 'object' || bot === null) throw new Error(`config.yaml：bot ${name} 的配置必须是键值对`);
     const extra = Object.keys(bot).filter(key => !['provider', 'model', 'effort'].includes(key));
     if (extra.length) throw new Error(`config.yaml：bot ${name} 有不认识的配置项：${extra.join('、')}`);
-    if (bot.provider !== 'claude' && bot.provider !== 'codex') throw new Error(`config.yaml：bot ${name} 的 provider 只能是 claude 或 codex`);
+    if (!PROVIDERS.includes(bot.provider)) throw new Error(`config.yaml：bot ${name} 的 provider 只能是 ${PROVIDERS.join('、')}`);
     for (const key of ['model', 'effort'] as const) if (bot[key] !== undefined && (typeof bot[key] !== 'string' || !MODEL_TOKEN.test(bot[key]))) throw new Error(`config.yaml：bot ${name} 的 ${key} 必须是模型或档位的名称，只含字母、数字和 . _ : - [ ]`);
   }
   config.compact = resolveCompact(input.compact);
@@ -96,9 +97,9 @@ function resolveCompact(raw: unknown): CompactConfig {
   const unknown = Object.keys(input).filter(key => !(key in defaults));
   if (unknown.length) throw new Error(`config.yaml：compact 里有不认识的配置项：${unknown.join('、')}`);
   // The default model and effort are Claude's; they must not follow a switch to Codex.
-  if (input.provider === 'codex') { delete defaults.model; delete defaults.effort; }
+  if (input.provider !== undefined && input.provider !== 'claude') { delete defaults.model; delete defaults.effort; }
   const compact = { ...defaults, ...input } as CompactConfig;
-  if (compact.provider !== 'claude' && compact.provider !== 'codex') throw new Error('config.yaml：compact.provider 只能是 claude 或 codex');
+  if (!PROVIDERS.includes(compact.provider)) throw new Error(`config.yaml：compact.provider 只能是 ${PROVIDERS.join('、')}`);
   for (const key of ['model', 'effort'] as const) if (compact[key] !== undefined && (typeof compact[key] !== 'string' || !MODEL_TOKEN.test(compact[key]))) throw new Error(`config.yaml：compact.${key} 必须是模型或档位的名称，只含字母、数字和 . _ : - [ ]`);
   for (const key of ['thresholdTokens', 'keepRounds', 'maxSummaryTokens'] as const) {
     if (!Number.isInteger(compact[key]) || compact[key] < 1) throw new Error(`config.yaml：compact.${key} 必须是正整数`);

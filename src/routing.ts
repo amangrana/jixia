@@ -10,14 +10,20 @@ export function designatedWriter(targets: readonly string[], defaultWriter: stri
   return targets.length === 1 ? targets[0] : defaultWriter;
 }
 
-export function resolveTargets(content: string, bots: readonly string[]): string[] {
+/** The bots named one by one with @name, in the bots' order. `@all` names none of them. */
+export function mentionedBots(content: string, bots: readonly string[]): string[] {
   const mentioned = new Set<string>();
   for (const match of content.matchAll(MENTION)) {
     const name = match[1].toLowerCase();
-    if (name === 'all') return [...bots];
     const bot = bots.find(candidate => candidate.toLowerCase() === name);
     if (bot) mentioned.add(bot);
   }
+  return bots.filter(bot => mentioned.has(bot));
+}
+
+export function resolveTargets(content: string, bots: readonly string[]): string[] {
+  for (const match of content.matchAll(MENTION)) if (match[1].toLowerCase() === 'all') return [...bots];
+  const mentioned = mentionedBots(content, bots);
   // Unknown names are ignored; a message that names no known bot goes to everyone.
-  return mentioned.size ? bots.filter(bot => mentioned.has(bot)) : [...bots];
+  return mentioned.length ? mentioned : [...bots];
 }

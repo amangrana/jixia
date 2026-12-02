@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ageText, appendToDraft, completeMention, counters, defaultLabels, effortsFor, groupState, initialState, mentionAt, mentionOptions, mergeRecords, quotaLevel, reducer, resetText } from '../web/src/state.ts';
+import { usable, ageText, appendToDraft, completeMention, counters, defaultLabels, effortsFor, groupState, initialState, mentionAt, mentionOptions, mergeRecords, quotaLevel, reducer, resetText } from '../web/src/state.ts';
 import type { Action, ChatMessage, State } from '../web/src/state.ts';
 
 const msg = (seq: number, from = 'user', type: ChatMessage['type'] = from === 'user' ? 'user' : 'reply'): ChatMessage => ({ seq, id: `id-${seq}`, ts: '2026-11-15T00:00:00.000Z', from, type, content: `c${seq}` });
@@ -177,4 +177,11 @@ test('the group switches come with the snapshot and follow pushes; a stale snaps
   state = reducer(state, { type: 'event', event: { group: 'a', type: 'switches', switches: { webSearch: true, keepSessions: false } } });
   state = reducer(state, { type: 'snapshot', id: 'a', snapshot: { ...snapshot([]), switches: { webSearch: false, keepSessions: false } }, seen });
   assert.deepEqual(groupState(state, 'a').switches, { webSearch: true, keepSessions: false });
+});
+
+test('a bot switched off arrives by push and is no longer usable; one that failed its login stays unusable when on', () => {
+  const bot = (name: string, enabled: boolean, on: boolean) => ({ name, provider: 'claude', enabled, on, login: { kind: 'subscription', detail: '' }, models: { models: [], defaultEfforts: [] } });
+  const state = run(initialState, { type: 'bots', bots: [bot('claude', true, true), bot('chatgpt', true, true)] }, { type: 'event', event: { type: 'bots', bots: [bot('claude', true, true), bot('chatgpt', true, false)] } });
+  assert.deepEqual(state.bots.map(entry => [entry.name, usable(entry)]), [['claude', true], ['chatgpt', false]]);
+  assert.equal(usable(bot('gemini', false, true)), false);
 });
